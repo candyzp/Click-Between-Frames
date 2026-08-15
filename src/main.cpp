@@ -26,7 +26,25 @@ constexpr Step EMPTY_STEP = Step {
 };
 
 std::vector<struct PlayerButtonCommand> inputVector;
-std::deque<struct Step> stepQueue;
+std::vector<struct Step> stepQueue;
+std::size_t stepQueueHead = 0;
+
+inline bool stepQueueEmpty() {
+	return stepQueueHead >= stepQueue.size();
+}
+
+inline Step const& stepQueueFront() {
+	return stepQueue[stepQueueHead];
+}
+
+inline void resetStepQueue() {
+	stepQueue.clear();
+	stepQueueHead = 0;
+}
+
+inline void discardStepQueueFront() {
+	if (!stepQueueEmpty()) ++stepQueueHead;
+}
 
 bool softToggle;
 bool enableRightClick;
@@ -51,7 +69,7 @@ based on when each input happened relative to the start of the frame
 void buildStepQueue(int stepCount) {
 	PlayLayer* playLayer = PlayLayer::get();
 	nextInput = EMPTY_INPUT;
-	stepQueue = {}; // shouldnt be necessary, but just in case
+	resetStepQueue();
 
 	#ifdef GEODE_IS_WINDOWS
 	if (linuxNative) linuxCheckInputs();
@@ -78,10 +96,18 @@ void buildStepQueue(int stepCount) {
 	if (!linuxNative) inputVector.insert(inputVector.end(), playLayer->m_queuedButtons.begin(), playLayer->m_queuedButtons.end());
 	playLayer->m_queuedButtons.clear();
 
+	// If there are no inputs, there is nothing to split. Keeping the queue
+	// empty sends every PlayerObject update through the vanilla fast path and
+	// avoids constructing throwaway Step entries on ordinary frames.
+	if (inputVector.empty()) {
+		lastFrameTime = currentFrameTime;
+		return;
+	}
+
 	TimestampType deltaTime = currentFrameTime - lastFrameTime;
 	TimestampType stepDelta = deltaTime / stepCount;
 
-	int inputIdx = 0;
+	std::size_t inputIdx = 0;
 	for (int i = 0; i < stepCount; i++) { // for each physics step of the frame
 		double elapsedTime = 0.0;
 		while (inputIdx < inputVector.size()) { // while loop to account for multiple inputs on the same step
@@ -102,7 +128,10 @@ void buildStepQueue(int stepCount) {
 	}
 
 	lastFrameTime = currentFrameTime;
-	inputVector.erase(inputVector.begin(), inputVector.begin() + inputIdx); // keep inputs with timestamps later than currentFrameTime
+	// The usual case is that every queued input was consumed. clear() keeps
+	// the vector capacity warm for the next click without shifting elements.
+	if (inputIdx == inputVector.size()) inputVector.clear();
+	else if (inputIdx > 0) inputVector.erase(inputVector.begin(), inputVector.begin() + inputIdx); // keep inputs with timestamps later than currentFrameTime
 }
 
 /*
@@ -110,10 +139,9 @@ return the first step in the queue,
 also check if an input happened on the previous step, if so run handleButton.
 */
 Step popStepQueue() {
-	if (stepQueue.empty()) return EMPTY_STEP;
+	if (stepQueueEmpty()) return EMPTY_STEP;
 
-	Step front = stepQueue.front();
-	double deltaFactor = front.deltaFactor;
+	Step front = stepQueue[stepQueueHead++];
 
 	if (nextInput.m_timestamp != 0) {
 		PlayLayer* playLayer = PlayLayer::get();
@@ -121,8 +149,6 @@ Step popStepQueue() {
 	}
 
 	nextInput = front.input;
-	stepQueue.pop_front();
-
 	return front;
 }
 
@@ -352,9 +378,9 @@ class $modify(GJBaseGameLayer) {
 	}
 
 	void processCommands(float p0, bool p1, bool p2) {
-		if (clickOnSteps && !stepQueue.empty()) {
+		if (clickOnSteps && !stepQueueEmpty()) {
 			Step step;
-			do step = popStepQueue(); while (!stepQueue.empty() && !step.endStep); // process 1 step (or more if theres an input)
+			do step = popStepQueue(); while (!stepQueueEmpty() && !step.endStep); // process 1 step (or more if theres an input)
 		}
 		GJBaseGameLayer::processCommands(p0, p1 ,p2);
 	}
@@ -396,8 +422,8 @@ class $modify(PlayerObject) {
 			return; 
 		}
 
-		inputThisStep = stepQueue.empty() ? false : !stepQueue.front().endStep;
-		if (!stepQueue.empty() && !inputThisStep && !clickOnSteps) stepQueue.pop_front();
+		inputThisStep = !stepQueueEmpty() && !stepQueueFront().endStep;
+		if (!stepQueueEmpty() && !inputThisStep && !clickOnSteps) discardStepQueueFront();
 		
 		if (skipUpdate
 			|| !pl
@@ -414,20 +440,24 @@ class $modify(PlayerObject) {
 		PlayerObject* p2 = pl->m_player2;
 		bool isDual = pl->m_gameState.m_isDualMode;
 		bool p1StartedOnGround = this->m_isOnGround;
-		bool p2StartedOnGround = p2->m_isOnGround;
+		bool p2StartedOnGround = false;
 
 		bool p1NotBuffering = p1StartedOnGround
 			|| this->m_touchingRings->count()
 			|| this->m_isDashing
 			|| (this->m_isDart || this->m_isBird || this->m_isShip || this->m_isSwing);
 
-		bool p2NotBuffering = p2StartedOnGround
-			|| p2->m_touchingRings->count()
-			|| p2->m_isDashing
-			|| (p2->m_isDart || p2->m_isBird || p2->m_isShip || p2->m_isSwing);
+		bool p2NotBuffering = false;
+		if (isDual) {
+			p2StartedOnGround = p2->m_isOnGround;
+			p2NotBuffering = p2StartedOnGround
+				|| p2->m_touchingRings->count()
+				|| p2->m_isDashing
+				|| (p2->m_isDart || p2->m_isBird || p2->m_isShip || p2->m_isSwing);
+		}
 
 		p1Pos = PlayerObject::getPosition(); // save for later to prevent desync with move triggers & some other issues
-		p2Pos = p2->getPosition();
+		if (isDual) p2Pos = p2->getPosition();
 
 		p1Split = p1NotBuffering;
 		p2Split = p2NotBuffering && isDual;
@@ -705,6 +735,11 @@ void toggleMod(bool disable) {
 }
 
 $on_mod(Loaded) {
+	// Keep the hot-path containers allocated so normal clicks do not need to
+	// grow storage during gameplay. Capacity stays warm after clear().
+	inputVector.reserve(16);
+	stepQueue.reserve(64);
+
 	Mod::get()->setSavedValue<bool>("is-linux", false);
 
 	toggleMod(Mod::get()->getSettingValue<bool>("soft-toggle"));
